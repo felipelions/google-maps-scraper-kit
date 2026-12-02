@@ -75,7 +75,8 @@ A UI em `/` usa cookie de sessão após login com `SCRAPER_UI_PASSWORD`. Integra
 | `GET` | `/api/v1/jobs/{id}/download?format=leads` | se configurada | CSV de leads limpo |
 | `GET` | `/api/v1/jobs/{id}/download?format=json` | se configurada | JSON array das mesmas linhas do CSV completo |
 | `DELETE` | `/api/v1/jobs/{id}` | se configurada | Apaga job e resultados (cancela se estiver rodando) |
-| `GET` | `/api/v1/cities?q=` | se configurada | Até 20 cidades `{label,lat,lon,country}` |
+| `GET` | `/api/v1/cities?q=` | se configurada | Até 50 cidades `{label,lat,lon,country}` (mundial; `?country=BR` filtra) |
+| `GET` | `/api/v1/segments?q=` | se configurada | Até 100 segmentos `{label}` (~4.050 catálogo Google + curadoria) |
 | `GET` | `/api/openapi.json` | não | Spec OpenAPI |
 | `GET` | `/api/docs` | não | Página HTML da API |
 
@@ -242,7 +243,7 @@ Remove o job e os arquivos de resultado. Se estiver rodando, cancela.
 
 ## 8. Cidades — `GET /api/v1/cities?q=`
 
-Autocomplete (até 20):
+Autocomplete (até 50):
 
 ```json
 [
@@ -251,9 +252,25 @@ Autocomplete (até 20):
 ```
 
 - Com `q`: maiores cidades cujo `"name, region, country"` começa com a query (fold de acentos).
-- Sem `q`: maiores cidades dos EUA (comportamento padrão do kit).
+- Sem `q`: maiores cidades do **mundo** (GeoNames cities1000, CC BY 4.0).
+- Opcional `?country=BR`: filtra para um país (código 2 letras).
 
 Use `lat`/`lon`/`country` retornados no create do job para centralizar o mapa.
+
+## 8A. Segmentos — `GET /api/v1/segments?q=`
+
+Autocomplete (até 100):
+
+```json
+[
+  { "label": "Dentists" },
+  { "label": "Dental Clinics" }
+]
+```
+
+- Catalogo completo: curadoria local (`business-types.json`, ~200 destaques) + catálogo completo do Google Business Profile (4.053, US English, `lobstrio/google-business-categories` commit `4ee1c47`), mesclados no engine.
+- Com `q`: começa-com-primeiro, depois contém; sem `q`: destaques curados primeiro.
+- O navegador não baixa mais do GitHub diretamente; o engine busca e cacheia no servidor (30 dias).
 
 ---
 

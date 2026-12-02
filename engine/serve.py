@@ -15,7 +15,7 @@ Google Maps, for email or socials jobs to the businesses' own websites, and for 
 to Google's public DNS (dns.google), nothing else.
 Standard library only.
 """
-import argparse, csv, gzip, hmac, html, io, json, os, re, secrets, signal, socket, socketserver, sqlite3, sys, threading, time, unicodedata, zlib
+import argparse, csv, gzip, hmac, html, io, json, os, re, secrets, signal, socket, socketserver, sqlite3, sys, threading, time, unicodedata, urllib.request, zlib
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -37,11 +37,11 @@ REPO = "https://github.com/Mahanaicoach/google-maps-scraper-kit"
 # than this copy. Nothing updates itself: the line says to run scripts/update.sh.
 RELEASES = "https://api.github.com/repos/Mahanaicoach/google-maps-scraper-kit/releases/latest"
 # The web UI's What and Where boxes offer only these, so nobody searches for a business type or a
-# place that does not exist: presets/business-types.json (hand-picked; add a niche there) and
+# place that does not exist: presets/business-types.json (hand-picked highlights; add a niche there) and
 # presets/cities.tsv.gz (GeoNames cities1000, CC BY 4.0: name, region, country code, lat, lon, biggest first).
 # What also offers Google Business Profile's category names (4,053, US English) from
-# lobstrio/google-business-categories, pinned to one commit. The browser loads that list from GitHub;
-# the kit ships no copy, because that repository has no licence file.
+# lobstrio/google-business-categories, pinned to one commit. The engine fetches that list server-side
+# and serves it via /api/v1/segments; the kit ships no copy, because that repository has no licence file.
 CATEGORIES = ("https://raw.githubusercontent.com/lobstrio/google-business-categories/"
               "4ee1c4788d07c812a32986177c2a51c28957062f/data/google-business-categories.txt")
 UI_COOKIE = "gmskit_ui"
@@ -64,8 +64,10 @@ def load_types(folder=None):
 
 
 TYPES = load_types()
-TYPES_JS = json.dumps(TYPES).replace("</", "<\\/")  # the What list, inlined in the page script
+TYPES_JS = json.dumps(TYPES).replace("</", "<\\/")  # curated highlights (~200), kept as fallback when the remote catalog fails
 _cities, _cities_lock = None, threading.Lock()
+_categories, _categories_lock, _categories_fetched_at = None, threading.Lock(), 0.0
+CATEGORIES_TTL = 30 * 24 * 3600  # remote Google catalog cache lifetime
 ENV_KEYS = ("SCRAPER_PORT", "SCRAPER_API_KEY", "SCRAPER_UI_PASSWORD", "SCRAPER_ALLOWED_HOSTS", "SCRAPER_HEADLESS")
 MAX_BODY = 1 << 20
 LOCAL = r"(localhost|127\.0\.0\.1|\[::1\])"
@@ -103,7 +105,7 @@ def origin_allowed(origin, host):
         return False
     origin_host = host_name(rest)
     if origin_host == host_name(host):
-        return True
+        return rest.lower() == host.lower()  # same host only with the same port
     return origin_host in ALLOWED_HOSTS
 
 
@@ -189,18 +191,92 @@ def cities():
     return _cities
 
 
-def find_cities(q, limit=20):
-    """The biggest cities whose "name, region, country" starts with q; with no q, the biggest in the US."""
+def find_cities(q, limit=50, country=None):
+    """The biggest cities whose "name, region, country" starts with q; with no q, the biggest worldwide.
+    Optional country filters to a 2-letter code (e.g. "BR")."""
     raw, q, out = q.strip(), fold(q), []
     if raw and not q:  # punctuation only: nothing can start with it
         return out
+    cc = (country or "").strip().upper()
+    if cc and not re.fullmatch(r"[A-Z]{2}", cc):
+        return out
     for row in cities():  # ponytail: a linear scan, about 30 ms; a prefix index if lookups ever lag
-        if row.startswith(q) if q else row.endswith("\tUS"):
-            _, label, lat, lon, cc = row.split("\t")
-            out.append({"label": label, "lat": lat, "lon": lon, "country": cc})
+        if cc and not row.endswith(f"\t{cc}"):
+            continue
+        if row.startswith(q) if q else True:
+            _, label, lat, lon, country_code = row.split("\t")
+            out.append({"label": label, "lat": lat, "lon": lon, "country": country_code})
             if len(out) == limit:
                 break
     return out
+
+
+def remote_categories():
+    """Google's category list (4,053 US English) fetched once and cached in memory + disk (30 days).
+
+    The upstream repository has no licence file, so the kit does not ship a copy; the engine fetches
+    it pinned at CATEGORIES and serves only what the API returns. On any failure we fall back to TYPES."""
+    global _categories, _categories_fetched_at
+    now = time.time()
+    with _categories_lock:
+        if _categories is not None and now - _categories_fetched_at < CATEGORIES_TTL:
+            return _categories
+        names = []
+        cache = os.path.join(browser.HOME, "categories.txt")
+        fresh = False
+        try:
+            fresh = now - os.stat(cache).st_mtime < CATEGORIES_TTL
+        except OSError:
+            pass
+        if fresh:
+            try:
+                with open(cache, encoding="utf-8", errors="replace") as f:
+                    names = [line.strip() for line in f if line.strip() and len(line.strip()) <= 80][:5000]
+            except OSError:
+                names = []
+        if not names:
+            try:
+                req = urllib.request.Request(CATEGORIES, headers={"User-Agent": "GMSKit-engine"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    text = r.read().decode("utf-8", "replace")
+                names = [line.strip() for line in text.splitlines() if line.strip() and len(line.strip()) <= 80][:5000]
+                try:
+                    os.makedirs(os.path.dirname(cache), exist_ok=True)
+                    with open(cache, "w", encoding="utf-8") as f:
+                        f.write("\n".join(names) + ("\n" if names else ""))
+                except OSError:
+                    pass
+            except Exception as e:  # offline / throttled: curated list alone keeps the What box alive
+                log(f"google categories fetch failed ({e.__class__.__name__}); serving {len(TYPES)} curated segments")
+                names = []
+        _categories, _categories_fetched_at = names, now
+        return _categories
+
+
+def all_segments():
+    """Curated highlights first, then the full Google catalog; deduplicated by singular base."""
+    have, out = set(), []
+    for name in list(TYPES) + list(remote_categories()):
+        base = fold(name).rstrip("s")
+        if base not in have:
+            have.add(base)
+            out.append(name)
+    return out
+
+
+def find_segments(q, limit=100):
+    """Segments from the full catalog; prefix matches first. Empty q returns the curated highlights."""
+    raw, q = (q or "").strip(), fold(q or "")
+    if raw and not q:
+        return []
+    first, rest = [], []
+    for name in all_segments():
+        f = fold(name)
+        if not q or f.startswith(q):
+            first.append({"label": name})
+        elif q in f:
+            rest.append({"label": name})
+    return (first + rest)[:limit]
 
 
 def log(msg):
@@ -284,9 +360,13 @@ OPENAPI = {
                                                           "?format=leads for the 8 lead fields and socials with junk "
                                                           "emails dropped, as scripts/scrape.py writes them; "
                                                           "?format=json for a JSON array of the same rows"}},
-        "/api/v1/cities": {"get": {"summary": "Up to 20 cities for the web UI's Where box, each {label, lat, lon, "
+        "/api/v1/cities": {"get": {"summary": "Up to 50 cities for the web UI's Where box, each {label, lat, lon, "
                                               "country}: ?q=aus gives the biggest whose \"name, region, country\" "
-                                              "starts with it, no q the biggest US cities (GeoNames, CC BY 4.0)"}},
+                                              "starts with it, no q the biggest worldwide; ?country=BR filters "
+                                              "to one country (GeoNames cities1000, CC BY 4.0)"}},
+        "/api/v1/segments": {"get": {"summary": "Up to 100 business segments for the web UI's What box: ?q=den "
+                                               "gives segments starting with it, else containing it. Empty q "
+                                               "returns the curated highlights first, then Google's full catalog (4,053)"}},
         "/api/openapi.json": {"get": {"summary": "This description as OpenAPI JSON (the page at /api/docs shows it)"}},
     },
 }
@@ -487,6 +567,7 @@ progress {{ display: block; width: 100%; max-width: 200px; height: 4px; margin-t
       <div class="row tags" id="wheres"></div></div>
   </div>
   <p class="hint soft">Escolha nas listas; adicione quantos quiser. Cada tipo de negócio é buscado em cada cidade, um job por cidade.</p>
+  <p class="hint soft" id="pick-summary" aria-live="polite"></p>
   <fieldset class="collect"><legend>Coletar</legend>
     <label class="chip"><input type="checkbox" id="email" checked> E-mails</label>
     <div class="collect-choice">
@@ -609,6 +690,15 @@ async function load() {{
 }}
 const TYPES = {types};
 const whats = [], wheres = [];
+function updateSummary() {{
+  const el = $('pick-summary');
+  if (!el) return;
+  const n = whats.length * wheres.length;
+  el.textContent = (whats.length && wheres.length)
+    ? whats.length + ' segmento(s) × ' + wheres.length + ' cidade(s) = ' + n + ' busca(s) em ' + wheres.length + ' job(s)'
+    : (whats.length ? whats.length + ' segmento(s) — escolha ao menos uma cidade.' : (wheres.length ? wheres.length + ' cidade(s) — escolha ao menos um segmento.' : ''));
+  el.hidden = !el.textContent;
+}}
 function tags(box, list) {{
   box.replaceChildren();
   list.forEach((v, i) => {{
@@ -616,6 +706,7 @@ function tags(box, list) {{
     b.textContent = text + ' ×'; b.setAttribute('aria-label', 'Remover ' + text);
     b.addEventListener('click', () => {{ list.splice(i, 1); tags(box, list); }}); box.appendChild(b);
   }});
+  updateSummary();
 }}
 function combo(input, box, source, choose) {{
   let items = [], active = -1, stale = false;
@@ -648,34 +739,26 @@ function combo(input, box, source, choose) {{
     }} else if (ev.key === 'Escape') show([]);
   }});
 }}
+let segTimer = 0;
 combo($('what'), $('what-opts'), (q, show) => {{
-  q = q.toLowerCase();
-  const hit = TYPES.filter(t => t.toLowerCase().includes(q)), first = hit.filter(t => t.toLowerCase().startsWith(q));
-  show(first.concat(hit.filter(t => !first.includes(t))).slice(0, 50).map(t => ({{label: t}})));
+  clearTimeout(segTimer);
+  segTimer = setTimeout(async () => {{
+    try {{
+      const r = await api('GET', '/api/v1/segments?q=' + encodeURIComponent(q)); if (!r.ok) return;
+      const found = await r.json();
+      if (q === $('what').value.trim() && document.activeElement === $('what')) show(found);
+    }} catch (e) {{ say(e.message, 'bad'); }}
+  }}, 120);
 }}, t => {{ if (!whats.includes(t.label)) whats.push(t.label); tags($('whats'), whats); }});
-(function () {{
-  const key = 'gmskit-categories', month = 30 * 86400000, base = s => s.toLowerCase().replace(/s$/, '');
-  function add(names) {{
-    const have = new Set(TYPES.map(base));
-    for (const n of names) if (!have.has(base(n))) {{ have.add(base(n)); TYPES.push(n); }}
-  }}
-  try {{
-    const c = JSON.parse(localStorage.getItem(key) || 'null');
-    if (c && Date.now() - c.t < month && Array.isArray(c.names)) return add(c.names);
-  }} catch (e) {{}}
-  fetch('{categories}', {{credentials: 'omit'}}).then(r => r.ok ? r.text() : '').then(t => {{
-    const names = t.split('\\n').map(s => s.trim()).filter(s => s && s.length <= 80).slice(0, 5000);
-    if (!names.length) return;
-    add(names);
-    try {{ localStorage.setItem(key, JSON.stringify({{t: Date.now(), names}})); }} catch (e) {{}}
-  }}).catch(() => {{}});
-}})();
 let timer = 0;
 combo($('where'), $('where-opts'), (q, show) => {{
   clearTimeout(timer);
   timer = setTimeout(async () => {{
     try {{
-      const r = await api('GET', '/api/v1/cities?q=' + encodeURIComponent(q)); if (!r.ok) return;
+      const m = q.match(/,\\s*([A-Za-z]{{2}})$/);
+      const cc = m ? m[1].toUpperCase() : '';
+      const needle = m ? q.slice(0, m.index).trim() : q;
+      const r = await api('GET', '/api/v1/cities?q=' + encodeURIComponent(needle) + (cc ? '&country=' + encodeURIComponent(cc) : '')); if (!r.ok) return;
       const found = await r.json();
       if (q === $('where').value.trim() && document.activeElement === $('where')) show(found);
     }} catch (e) {{ say(e.message, 'bad'); }}
@@ -687,6 +770,10 @@ $('f').addEventListener('submit', async ev => {{
     return say('"' + box.value.trim() + '" ainda não foi escolhido. Escolha na lista ou limpe o campo.', 'bad'); }}
   if (!whats.length || !wheres.length) {{ (whats.length ? $('where') : $('what')).focus();
     return say('Escolha pelo menos um tipo de negócio e uma cidade nas listas.', 'bad'); }}
+  const combos = whats.length * wheres.length;
+  if (wheres.length > 50 || combos > 50) {{
+    if (!confirm('Você selecionou ' + whats.length + ' segmento(s) × ' + wheres.length + ' cidade(s) = ' + combos + ' buscas em ' + wheres.length + ' jobs.\\n\\nIsso pode levar bastante tempo e gerar rate-limit temporário do Google no IP do servidor. Continuar?')) return;
+  }}
   const proxies = $('proxies').value.split('\\n').map(s => s.trim()).filter(Boolean);
   const go = $('go'); go.disabled = true; go.textContent = 'Iniciando…';
   let started = 0;
@@ -709,6 +796,7 @@ $('f').addEventListener('submit', async ev => {{
   finally {{ go.disabled = false; go.textContent = 'Iniciar scraping'; load(); }}
 }});
 load(); setInterval(load, 3000);
+updateSummary();
 (function () {{
   const key = 'gmskit-update', day = 86400000, mine = '{version}';
   const num = v => (String(v).replace(/^v/, '').split('.').slice(0, 3).map(x => parseInt(x, 10) || 0));
@@ -783,7 +871,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_app(self):
         nonce = secrets.token_urlsafe(16)
         csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
-               "connect-src 'self' https://raw.githubusercontent.com https://api.github.com; img-src 'self' data:; "
+               "connect-src 'self' https://api.github.com; img-src 'self' data:; "
                "form-action 'self'; base-uri 'none'; "
                "frame-ancestors 'none'")
         logout = '<button class="link" type="submit">Sair</button>'
@@ -871,7 +959,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, docs_page(nonce).encode(), "text/html; charset=utf-8",
                               [("Content-Security-Policy", csp)])
         if path == "/api/v1/cities":
-            return self.reply(200, find_cities(urllib.parse.parse_qs(query).get("q", [""])[0][:100]))
+            qs = urllib.parse.parse_qs(query)
+            return self.reply(200, find_cities(qs.get("q", [""])[0][:100], 50, qs.get("country", [""])[0][:2]))
+        if path == "/api/v1/segments":
+            qs = urllib.parse.parse_qs(query)
+            return self.reply(200, find_segments(qs.get("q", [""])[0][:100], 100))
         if path == "/api/openapi.json":
             return self.reply(200, OPENAPI)
         if path in ("/", "/login"):
@@ -1073,6 +1165,7 @@ def main():
         extras.append("UI login required")
     log(f"engine {VERSION} on {where} (browser: {chrome or 'none found'}{'' if headless else ', as a window'}"
         f"{', ' + ', '.join(extras) if extras else ''})")
+    log(f"catalog loaded: {len(all_segments())} segments (curated {len(TYPES)} + google catalog), {len(cities())} cities")
     if not headless and browser.always_headless(chrome):
         log("SCRAPER_HEADLESS=0 is set, but the only browser is the downloaded headless shell, which cannot "
             "open a window: install Google Chrome (or Chromium, Edge, Brave) for window mode")

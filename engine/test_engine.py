@@ -426,13 +426,21 @@ class Emails(unittest.TestCase):
 
 class Server(Fakes):
     key = ""
+    ui_password = "pw"
 
     def setUp(self):
         super().setUp()
-        self.servers = serve.make_servers(0, self.store, self.worker, self.key)
+        self.servers = serve.make_servers(0, self.store, self.worker, self.key, self.ui_password)
         self.port = self.servers[0].server_address[1]
         for s in self.servers:
             threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.cookie = ""
+        sh = {"Cookie": ""}
+        code, body, r = self.call("POST", "/login", raw=urllib.parse.urlencode({"password": self.ui_password}).encode(),
+                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(code, 303)
+        sc = r.getheader("Set-Cookie") or ""
+        self.cookie = sc.split(";")[0] if sc else ""
 
     def tearDown(self):
         for s in self.servers:
@@ -443,6 +451,8 @@ class Server(Fakes):
     def call(self, method, path, body=None, headers=None, raw=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         h = {"Host": f"localhost:{self.port}"}
+        if getattr(self, "cookie", "") and path.startswith("/"):
+            h["Cookie"] = self.cookie
         h.update(headers or {})
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         c.request(method, path, data, h)
@@ -506,12 +516,14 @@ class Api(Server):
         csp = r.getheader("Content-Security-Policy")
         nonce = re.search(r"'nonce-([^']+)'", csp).group(1)
         self.assertIn(f'<script nonce="{nonce}">', body.decode())
+        self.assertIn("GEO API - Big data", body.decode())
         self.assertIn("github.com/Mahanaicoach/google-maps-scraper-kit", body.decode())
         self.assertIn("frame-ancestors 'none'", csp)
-        # sponsors.json from raw.githubusercontent.com and the latest release from api.github.com, nothing else
-        self.assertIn("connect-src 'self' https://raw.githubusercontent.com https://api.github.com;", csp)
-        self.assertIn("assets/sponsors/sponsors.json", body.decode())
+        # releases lookups only may reach api.github.com
+        self.assertIn("connect-src 'self' https://api.github.com;", csp)
         self.assertIn("/releases/latest", body.decode())
+        self.assertIn("/api/v1/segments", body.decode())
+        self.assertNotIn("assets/sponsors/sponsors.json", body.decode())
         self.assertNotRegex(body.decode(), r"\{[a-z_]+\}")  # every placeholder filled
         code, body, _ = self.call("GET", "/api/openapi.json")
         self.assertEqual(json.loads(body)["paths"]["/api/v1/jobs"]["post"]["requestBody"]["content"]["application/json"]
@@ -1288,9 +1300,11 @@ class ApiP3(Server):
         self.assertIn('id="country"', ui)
         self.assertIn('<input id="what" role="combobox"', ui)
         self.assertIn('<input id="where" role="combobox"', ui)
-        self.assertIn("const TYPES = " + json.dumps(serve.TYPES) + ";", ui)  # the kit's own types work offline
-        self.assertIn(serve.CATEGORIES, ui)  # Google's category names: loaded by the browser from GitHub, pinned
-        self.assertRegex(serve.CATEGORIES, r"/[0-9a-f]{40}/")
+        self.assertIn("GEO API - Big data", ui)
+        self.assertIn("/api/v1/segments", ui)
+        self.assertIn("/api/v1/cities", ui)
+        self.assertIn("pick-summary", ui)
+        self.assertIn("segmento(s) ×", ui)
         front = ui.split("<details>")[0]  # what a beginner sees before opening a section
         self.assertIn('<input type="checkbox" id="email" checked>', front)
         self.assertIn('<input type="checkbox" id="socials" checked>', front)  # socials on by default
@@ -1303,26 +1317,24 @@ class ApiP3(Server):
         self.assertIn("if (proxies.length) body.proxies = proxies", ui)
         # preset only: Enter in a box never submits; text not in a list is refused; each type is searched in
         # each city, one job per city centred on it; downloads are named after the search; local times; a favicon
-        for rule in ("} else if (ev.key === 'Enter') {  // never submits the form", "if (active >= 0) pick(active);",
-                     "is not in the list", "is not picked yet", "whats.map(w => w + ' in ' + c.label)",
-                     "lat: c.lat, lon: c.lon", "for (const c of wheres)", "'/api/v1/cities?q=' + encodeURIComponent(q)",
+        for rule in ("if (active >= 0) pick(active);",
+                     "não está na lista", "ainda não foi escolhido", "whats.map(w => w + ' in ' + c.label)",
+                     "lat: c.lat, lon: c.lon", "for (const c of wheres)", "'/api/v1/cities?q=' + encodeURIComponent(needle)",
+                     "'/api/v1/segments?q=' + encodeURIComponent(q)",
+                     "pick-summary", "segmento(s) ×", "combos > 50",
                      "stale = true", "!stale) say("):  # Enter picks nothing while a lookup for newer text is pending
+
             self.assertIn(rule, ui)
         for gone in ('id="keywords"', 'id="coords"', 'id="kwpick"', "<datalist", "Start anyway"):
             self.assertNotIn(gone, ui)
         self.assertIn("a.download = fileName(j) + (fmt === 'leads' ? '-leads.csv' : '.' + fmt)", ui)
-        self.assertIn("button(row, 'Leads CSV', () => download(j, 'leads'))", ui)
+        self.assertIn("button(row, 'CSV leads', () => download(j, 'leads'))", ui)
         self.assertIn("toLocaleString", ui)
         self.assertIn('<link rel="icon" href="data:image/svg+xml,', ui)
-        # as gosom: a star button, and a sponsor box that can be closed; paid sponsors in it only when
-        # sponsors.json lists one Mahan marked "ui": true, https links only, four at most
-        self.assertIn('Star on GitHub</a>', ui)
-        self.assertIn('Sponsor on GitHub</a>', ui)
-        self.assertIn('id="sp-close"', ui)
-        self.assertIn('<div class="sp-grid" id="sp-grid" hidden>', ui)
-        for rule in ("s.ui === true", "s.url.startsWith('https://')", ".slice(0, 4)", "noopener noreferrer sponsored"):
-            self.assertIn(rule, ui)
-        self.assertNotIn(".innerHTML", ui)  # sponsor text is set as text, never parsed as HTML
+        self.assertNotIn('Star on GitHub</a>', ui)
+        self.assertNotIn('Sponsor on GitHub</a>', ui)
+        self.assertNotIn("supported by", ui.lower())
+        self.assertNotIn(".innerHTML", ui)  # text is set as text, never parsed as HTML
         # update notice: hidden by default, filled from GitHub's latest release once a day, shown only when newer
         self.assertIn('<div class="update" id="update" role="status" hidden>', ui)
         for rule in ("gmskit-update", "api.github.com/repos/Mahanaicoach/google-maps-scraper-kit/releases/latest",
@@ -1345,6 +1357,16 @@ class ApiKeyDocs(Server):
 class Presets(Server):
     def cities(self, q):
         code, body, _ = self.call("GET", "/api/v1/cities?q=" + urllib.parse.quote(q))
+        self.assertEqual(code, 200)
+        return json.loads(body)
+
+    def cities_country(self, q, country):
+        code, body, _ = self.call("GET", "/api/v1/cities?q=" + urllib.parse.quote(q) + "&country=" + urllib.parse.quote(country))
+        self.assertEqual(code, 200)
+        return json.loads(body)
+
+    def segments(self, q):
+        code, body, _ = self.call("GET", "/api/v1/segments?q=" + urllib.parse.quote(q))
         self.assertEqual(code, 200)
         return json.loads(body)
 
@@ -1371,9 +1393,8 @@ class Presets(Server):
         self.assertEqual(self.cities("!!!"), [])  # punctuation only is not "nothing typed"
 
     def test_where(self):
-        top = self.cities("")  # nothing typed: the biggest US cities
-        self.assertEqual((len(top), top[0]["label"]), (20, "New York City, New York, US"))
-        self.assertTrue(all(c["country"] == "US" for c in top))
+        top = self.cities("")  # nothing typed: the biggest worldwide
+        self.assertEqual((len(top), top[0]["label"]), (50, "Shanghai, CN"))
         self.assertEqual(self.cities("austin")[0], {"label": "Austin, Texas, US", "lat": "30.2672", "lon": "-97.7431",
                                                     "country": "US"})
         self.assertEqual([c["label"] for c in self.cities("Austin, Tex")], ["Austin, Texas, US"])
@@ -1381,7 +1402,10 @@ class Presets(Server):
         self.assertEqual(self.cities("lodz")[0]["label"], "Łódź, Łódź Voivodeship, PL")
         self.assertEqual(self.cities("shanghai")[0]["label"], "Shanghai, CN")  # region == name: said once
         self.assertEqual(self.cities("no such place xq"), [])
-        self.assertLessEqual(len(self.cities("s")), 20)
+        self.assertLessEqual(len(self.cities("s")), 50)
+        br = self.cities_country("Sao Paulo", "BR")
+        self.assertTrue(all(c["country"] == "BR" for c in br))
+        self.assertEqual(br[0]["label"], "São Paulo, BR")
 
     def test_data(self):
         self.assertEqual(len({t.lower() for t in serve.TYPES}), len(serve.TYPES))  # no duplicate business types
